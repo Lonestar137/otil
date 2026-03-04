@@ -118,31 +118,40 @@ CRITICAL RULES:
 
 
 def check_relevance(model: ChatOllama, user_text: str, existing_files: list[dict]) -> tuple[Optional[str], Optional[str]]:
+    """Check if new notes should be merged with an existing file based on content similarity."""
     if not existing_files:
         return None, None
     
-    files_description = "\n".join([f"- {f['name']}" for f in existing_files])
+    # Read first 500 chars of each file to understand content
+    files_with_content = []
+    for f in existing_files:
+        try:
+            with open(f["path"], "r") as file:
+                preview = file.read(500)  # First 500 chars
+                files_with_content.append(f"- {f['name']}: {preview[:200]}...")
+        except Exception:
+            files_with_content.append(f"- {f['name']}: (unable to read)")
     
-    prompt = f"""Check if these notes are about THE EXACT SAME SUBJECT/TOPIC as any existing file.
+    files_description = "\n".join(files_with_content)
+    
+    prompt = f"""Check if these new notes should be merged with ANY existing file.
 
-EXISTING FILES:
+EXISTING FILES (with content preview):
 {files_description}
 
-NOTES:
+NEW NOTES:
 {user_text}
 
 STRICT RULES:
-- Only say RELEVANT if the notes are about the EXACT same topic/subject
-- NixOS notes are NOT relevant to Python/FastAPI notes
-- GPU/hardware notes are NOT relevant to API/web framework notes
-- If in doubt, say NO
+- Only say RELEVANT if notes are about THE EXACT SAME specific topic
+- Dual monitor setup is NOT relevant to OpenCL/ROCM
+- Docker Compose is NOT relevant to GPU/graphics
+- NixOS display config is NOT relevant to Docker containers
+- When in doubt, say NO (better to create new file than merge incorrectly)
 
-Respond with EXACTLY ONE line (no explanation):
-RELEVANT:<filename> - if about the SAME topic
-NO - if about a different topic
-
-Example: RELEVANT:python-api-design
-Example: NO
+Respond with EXACTLY ONE line:
+RELEVANT:<exact-filename> - if about the SAME specific topic
+NO - if different topic or unsure
 """
     
     response = model.invoke([HumanMessage(content=prompt)])
@@ -312,19 +321,218 @@ def save_note(filename: str, content: str, file_format: str, notes_dir: Path) ->
     return filepath
 
 
+def select_relevant_files(model: ChatOllama, question: str, existing_files: list[dict]) -> list[str]:
+    """Select files relevant to the question based on filenames."""
+    if not existing_files:
+        return []
+    
+    files_list = "\n".join([f"- {f['name']}" for f in existing_files])
+    
+    prompt = f"""Given this question, which files might contain relevant information?
+
+QUESTION:
+{question}
+
+AVAILABLE FILES:
+{files_list}
+
+Select ALL files that might be relevant to answering this question.
+Respond with filenames only, one per line, or "NONE" if no files are relevant.
+
+Example response:
+opencl-amdgpu-support
+dual-monitor-setup
+"""
+    
+    response = model.invoke([HumanMessage(content=prompt)])
+    content = response.content.strip()
+    
+    if content.upper() == "NONE":
+        return []
+    
+    # Parse filenames from response
+    selected = []
+    for line in content.split("\n"):
+        line = line.strip().strip("-").strip()
+        if line and line.upper() != "NONE":
+            # Match against existing files
+            for f in existing_files:
+                if f["name"] in line or line in f["name"]:
+                    if f["name"] not in selected:
+                        selected.append(f["name"])
+                    break
+    
+    return selected
+
+
+def check_need_more_files(model: ChatOllama, question: str, read_files: dict[str, str], 
+                           remaining_files: list[dict]) -> list[str]:
+    """Ask LLM if it needs more files after reading initial set."""
+    if not remaining_files:
+        return []
+    
+    files_content = "\n\n".join([f"=== {name} ===\n{content}" for name, content in read_files.items()])
+    remaining_list = "\n".join([f"- {f['name']}" for f in remaining_files])
+    
+    prompt = f"""Based on the files you've read, do you need any additional files to answer this question?
+
+QUESTION:
+{question}
+
+FILES ALREADY READ:
+{files_content}
+
+REMAINING AVAILABLE FILES:
+{remaining_list}
+
+If you need more files to give a complete answer, list their names (one per line).
+If you have enough information, respond with "NONE".
+
+Response:"""
+    
+    response = model.invoke([HumanMessage(content=prompt)])
+    content = response.content.strip()
+    
+    if content.upper() == "NONE":
+        return []
+    
+    # Parse additional filenames
+    additional = []
+    for line in content.split("\n"):
+        line = line.strip().strip("-").strip()
+        if line and line.upper() != "NONE":
+            for f in remaining_files:
+                if f["name"] in line or line in f["name"]:
+                    if f["name"] not in additional:
+                        additional.append(f["name"])
+                    break
+    
+    return additional
+
+
+def answer_question(model: ChatOllama, question: str, files_content: dict[str, str]) -> str:
+    """Generate answer based on question and file contents."""
+    if not files_content:
+        return "No relevant notes found to answer your question."
+    
+    files_text = "\n\n".join([f"=== {name} ===\n{content}" for name, content in files_content.items()])
+    
+    prompt = f"""Answer this question based on the notes provided.
+
+QUESTION:
+{question}
+
+RELEVANT NOTES:
+{files_text}
+
+Provide a clear, concise answer. If the notes don't contain enough information, say so.
+
+ANSWER:"""
+    
+    response = model.invoke([HumanMessage(content=prompt)])
+    return response.content.strip()
+
+
+def ask_question(model_name: str, question: str):
+    """Main function to handle question-answering workflow."""
+    notes_dir = get_notes_dir()
+    existing_files = list_existing_files(notes_dir)
+    
+    if not existing_files:
+        click.echo("No notes found in your notes directory.")
+        return
+    
+    model = get_model(model_name)
+    
+    # Step 1: Select relevant files
+    click.echo("Analyzing available notes...")
+    selected_filenames = select_relevant_files(model, question, existing_files)
+    
+    if not selected_filenames:
+        click.echo("No relevant notes found for your question.")
+        return
+    
+    click.echo(f"Found {len(selected_filenames)} potentially relevant file(s):")
+    for name in selected_filenames:
+        click.echo(f"  - {name}")
+    click.echo()
+    
+    # Step 2: Read selected files
+    read_files = {}
+    selected_paths = {f["name"]: f["path"] for f in existing_files if f["name"] in selected_filenames}
+    
+    for name, path in selected_paths.items():
+        try:
+            with open(path, "r") as f:
+                read_files[name] = f.read()
+        except Exception as e:
+            click.echo(f"Warning: Could not read {name}: {e}")
+    
+    # Step 3: Check if more files are needed
+    remaining_files = [f for f in existing_files if f["name"] not in selected_filenames]
+    if remaining_files:
+        click.echo("Checking if additional files are needed...")
+        additional_filenames = check_need_more_files(model, question, read_files, remaining_files)
+        
+        if additional_filenames:
+            click.echo(f"Reading {len(additional_filenames)} additional file(s):")
+            for name in additional_filenames:
+                click.echo(f"  - {name}")
+                # Find and read additional files
+                for f in remaining_files:
+                    if f["name"] == name:
+                        try:
+                            with open(f["path"], "r") as file:
+                                read_files[name] = file.read()
+                        except Exception as e:
+                            click.echo(f"Warning: Could not read {name}: {e}")
+                        break
+            click.echo()
+    
+    # Step 4: Generate answer
+    click.echo("Generating answer...\n")
+    answer = answer_question(model, question, read_files)
+    
+    # Display answer with formatting
+    console.print(f"[bold cyan]Question:[/bold cyan] {question}\n")
+    console.print(f"[bold green]Answer:[/bold green]\n{answer}")
+    console.print(f"\n[dim]Based on {len(read_files)} note(s)[/dim]")
+
+
 @click.command()
 @click.option("--model", "-m", default="llama3.2", help="Ollama model to use")
 @click.option("--format", "-f", "file_format", default=DEFAULT_FORMAT, help="Output format (yaml, json, md, txt)")
 @click.option("--edit", "-e", is_flag=True, help="Edit existing notes instead of creating new ones")
 @click.option("--no-editor", is_flag=True, help="Skip editor, read from stdin or use arguments")
-@click.argument("filename", required=False)
-def main(model: str, file_format: str, edit: bool, no_editor: bool, filename: Optional[str]):
+@click.option("--ask", "-a", is_flag=True, help="Ask a question about your notes")
+@click.argument("text", required=False)
+def main(model: str, file_format: str, edit: bool, no_editor: bool, ask: bool, text: Optional[str]):
     """Otil - AI-powered note taking CLI
     
-    Usage: otil (reads from editor)
-           otil --no-editor < text.txt (reads from stdin)
-           otil --no-editor "my notes here" (reads from argument)
+    Usage: 
+        otil                          # Open editor for new note
+        otil --no-editor < file.txt   # Read note from stdin
+        otil --no-editor "text"       # Create note from argument
+        otil --ask "your question"    # Ask a question about your notes
+        otil --edit filename.yaml     # Edit existing note
     """
+    
+    # Handle question mode
+    if ask:
+        if not text:
+            click.echo("Error: --ask requires a question")
+            click.echo("Usage: otil --ask \"your question here\"")
+            sys.exit(1)
+        
+        click.echo(f"Notes directory: {NOTES_DIR}")
+        click.echo(f"Model: {model}")
+        click.echo()
+        
+        ask_question(model, text)
+        return
+    
+    # Handle note-taking mode (existing functionality)
+    filename = text  # In non-ask mode, text argument is treated as filename
     
     click.echo(f"Using editor: {get_editor()}")
     click.echo(f"Notes directory: {NOTES_DIR}")

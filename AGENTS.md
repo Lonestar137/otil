@@ -4,7 +4,10 @@ This document provides guidelines for AI coding agents working on the `otil` cod
 
 ## Project Overview
 
-**otil** is a Python CLI application that formats and organizes notes using Ollama and Langchain. It opens an editor, processes notes with an LLM, and saves them in structured formats (YAML, JSON, Markdown, TXT) with intelligent file management.
+**otil** is a Python CLI application that formats and organizes notes using Ollama and Langchain. It has two main modes:
+
+1. **Note-taking mode**: Opens an editor, processes notes with an LLM, and saves them in structured formats (YAML, JSON, Markdown, TXT) with intelligent file management.
+2. **Question-answering mode**: Uses `--ask` flag to query your existing notes. The LLM selects relevant files, reads them, determines if additional files are needed, and provides an answer based on the content.
 
 ## Build & Development Commands
 
@@ -25,11 +28,14 @@ python3 -m py_compile src/otil/cli.py
 
 ### Running
 ```bash
-# Run CLI
+# Run CLI (create/edit notes)
 otil
 
 # Run directly with Python
 python -m otil.cli
+
+# Ask questions about your notes
+otil --ask "How do I enable OpenCL?"
 ```
 
 ### Testing
@@ -46,6 +52,9 @@ otil -f md "test markdown note"
 
 # Test editing existing notes
 otil --edit test-note.yaml
+
+# Test question-answering
+otil --ask "What GPU configuration do I have?" -m llama3.2
 ```
 
 ### Linting/Type Checking
@@ -121,11 +130,20 @@ except FileNotFoundError:
 
 ## Architecture & Patterns
 
-### Core Flow
+### Core Flow (Note-taking Mode)
 ```
 open_editor() → format_notes() → determine_filename() → save_note()
                     ↓                   ↓
             build_format_prompt()   check_relevance() + generate_filename()
+```
+
+### Question-Answering Flow
+```
+ask_question() → select_relevant_files() → read files → check_need_more_files() 
+                                                              ↓
+                                                    (optionally read more files)
+                                                              ↓
+                                                       answer_question()
 ```
 
 ### LLM Interaction
